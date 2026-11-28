@@ -1,4 +1,4 @@
-{ pkgs, vars, ... }:
+{ lib, pkgs, vars, ... }:
 
 {
   imports = [
@@ -35,6 +35,13 @@
   i18n.defaultLocale = "en_GB.UTF-8";
 
   nix.settings = {
+    # Keep builds and downloads within the Pi 3's 1 GiB of RAM.
+    max-jobs = lib.mkForce 1;
+    cores = lib.mkForce 1;
+    max-substitution-jobs = 1;
+    http-connections = 1;
+    nar-buffer-size = 1024 * 1024;
+
     substituters = [
       "https://cache.nixos.org/"
       "https://arm.cachix.org/"
