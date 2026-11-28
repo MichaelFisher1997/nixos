@@ -29,7 +29,6 @@
     nixosConfigurations = {
       hypr-nix = mkHost "x86_64-linux" "hypr-nix" (import ./hosts/hypr-nix/vars.nix);
       hyprtop = mkHost "x86_64-linux" "hyprtop" (import ./hosts/hyprtop/vars.nix);
-      hyprpi = mkHost "aarch64-linux" "hyprpi" (import ./hosts/hyprpi/vars.nix);
     };
   };
 }
