@@ -25,7 +25,7 @@
   programs.ssh = {
     askPassword = "${pkgs.kdePackages.ksshaskpass}/bin/ksshaskpass";
     extraConfig = ''
-      Match localuser ${vars.user.name}
+      Match localuser ${vars.user.name} originalhost *,!win11
         IdentityFile %d/.ssh/infra
         IdentitiesOnly yes
     '';

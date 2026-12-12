@@ -1,0 +1,307 @@
+{ config, lib, pkgs, vars, ... }:
+let
+  cfg = config.windowsVM;
+  user = vars.user.name;
+  dir = "/var/lib/libvirt/images/win11";
+  disk = "${dir}/windows.qcow2";
+  glassPython = pkgs.python3.withPackages (p: [ p.libvirt ]);
+  glass = pkgs.looking-glass-client.overrideAttrs (old: {
+    # SPICE is intentional: don't cover it with B7's missing-host dialog.
+    postPatch = (old.postPatch or "") + ''
+      substituteInPlace src/main.c \
+        --replace-fail 'if (waitCount == 30)' 'if (false)'
+    '';
+  });
+  domain = pkgs.writeText "win11.xml" ''
+    <domain type="kvm">
+      <name>win11</name>
+      <uuid>ff08217b-56e5-4c88-ba49-5edf3bdadf03</uuid>
+      <memory unit="GiB">${toString cfg.memoryGB}</memory>
+      <vcpu>${toString cfg.cores}</vcpu>
+      <os firmware="efi">
+        <type arch="x86_64" machine="q35">hvm</type>
+        <firmware>
+          <feature enabled="yes" name="secure-boot"/>
+        </firmware>
+        <boot dev="hd"/><boot dev="cdrom"/>
+      </os>
+      <features><acpi/><apic/><smm state="on"/></features>
+      <cpu mode="host-passthrough">
+        <topology sockets="1" cores="${toString cfg.cores}" threads="1"/>
+      </cpu>
+      <clock offset="localtime"/>
+      <devices>
+        <disk type="file" device="disk">
+          <driver name="qemu" type="qcow2"/>
+          <source file="${disk}"/><target dev="sda" bus="sata"/>
+        </disk>
+        <disk type="file" device="cdrom">
+          <target dev="sdb" bus="sata"/><readonly/>
+        </disk>
+        <disk type="file" device="cdrom">
+          <target dev="sdc" bus="sata"/><readonly/>
+        </disk>
+        <disk type="file" device="cdrom">
+          <source file="${dir}/ssh.iso"/>
+          <target dev="sdd" bus="sata"/><readonly/>
+        </disk>
+        <interface type="user">
+          <mac address="52:54:00:ae:31:11"/>
+          <model type="e1000e"/>
+          <backend type="passt"/>
+          <portForward proto="tcp" address="127.0.0.1">
+            <range start="13389" to="3389"/>
+            <range start="12222" to="22"/>
+          </portForward>
+        </interface>
+        <tpm model="tpm-crb"><backend type="emulator" version="2.0"/></tpm>
+        <input type="tablet" bus="usb"/>
+        <graphics type="spice"><listen type="none"/></graphics>
+        <channel type="spicevmc"><target type="virtio" name="com.redhat.spice.0"/></channel>
+        <video><model type="vga"/></video>
+      </devices>
+    </domain>
+  '';
+  drives = map (m: "/drive:${m.drive},${m.path}") cfg.mounts;
+  # Microsoft Windows 11 26H2 x64, English International and English (US).
+  isoHashes = {
+    en-GB = "7e3f373bd3c2321b5d5125dfcf718dfbf1a0abc50a267118669951890df98a5d";
+    en-US = "bd4307df32bc8af33b39ccecb1174aeb345386630f89a2b86c7a4e36b55ea650";
+  };
+  isoStore = pkgs.writeShellApplication {
+    name = "win11-store-iso";
+    runtimeInputs = [ pkgs.coreutils pkgs.qemu pkgs.jq ];
+    text = ''
+      cd ${dir}
+      if [[ $1 == install-locale ]]; then
+        if ! qemu-img map -f qcow2 --output=json windows.qcow2 | jq -e 'length > 0 and all(.[]; .zero == true)' >/dev/null; then
+          echo "Installation requires a blank, offline VM disk. Use win11 console to resume." >&2
+          exit 1
+        fi
+        cat windows.locale
+        exit
+      fi
+      verify() {
+        local digest
+        digest=$(sha256sum "$1") || return 1
+        case "''${digest%% *}" in
+          ${lib.concatStringsSep "\n" (lib.mapAttrsToList (locale: hash: "${hash}) echo ${locale} > windows.locale ;;") isoHashes)}
+          *) return 1 ;;
+        esac
+      }
+      if [[ $1 == check ]]; then
+        [[ -f windows.iso ]] && verify windows.iso
+        exit
+      fi
+      tmp=$(mktemp windows.iso.XXXXXXXX)
+      trap 'rm -f "$tmp"' EXIT
+      cat > "$tmp"
+      verify "$tmp" || { echo "Windows ISO checksum mismatch; installation stopped." >&2; exit 1; }
+      chgrp qemu-libvirtd "$tmp"
+      chmod 0640 "$tmp"
+      mv -T "$tmp" windows.iso
+    '';
+  };
+  client = pkgs.writeShellApplication {
+    name = "win11";
+    runtimeInputs = with pkgs; [ libvirt virt-viewer freerdp coreutils curl xdg-utils ];
+    text = ''
+      export LIBVIRT_DEFAULT_URI=qemu:///system LC_ALL=C
+      prepare_iso() {
+        local store=${isoStore}/bin/win11-store-iso
+        local page=https://www.microsoft.com/en-gb/software-download/windows11
+        local source
+        sudo -v
+        if sudo "$store" check; then
+          echo "Verified cached Windows ISO."
+          return
+        fi
+        for source in "$HOME"/Downloads/Win11*English*x64*.iso "$HOME"/Downloads/Windows11_Client_x64_en-*.iso; do
+          # Open the user's file without root privileges.
+          # shellcheck disable=SC2024
+          if [[ -f $source ]] && sudo "$store" import < "$source"; then return; fi
+        done
+        echo "Select Windows 11 x64, English or English International, then copy the 64-bit download link:"
+        echo "$page"
+        xdg-open "$page" || true
+        read -rs -p "Microsoft download URL (hidden): " source
+        echo
+        case "$source" in
+          https://software.download.prss.microsoft.com/*|https://software-download.microsoft.com/*) ;;
+          *) echo "Expected a direct Microsoft ISO link." >&2; exit 1 ;;
+        esac
+        sudo -v
+        [[ $source != *'"'* && $source != *\\* && $source != *[[:space:]]* ]] || exit 1
+        printf 'url = "%s"\n' "$source" | curl --disable --fail --location --proto '=https' \
+          --progress-bar --config - | sudo -n "$store" import
+      }
+      start() {
+        if [[ $(virsh domstate win11) == "shut off" ]]; then
+          virsh start win11
+        fi
+      }
+      case "''${1:-desktop}" in
+        on|start) start ;;
+        status) virsh dominfo win11 ;;
+        off|stop)
+          if [[ $(virsh domstate win11) != "shut off" ]]; then
+            virsh shutdown win11
+          fi ;;
+        download) prepare_iso ;;
+        install)
+          [[ $(virsh domstate win11) == "shut off" ]] || exit 1
+          prepare_iso
+          locale=$(sudo ${isoStore}/bin/win11-store-iso install-locale)
+          virsh define --validate ${domain}
+          virsh change-media win11 sdb ${dir}/windows.iso --insert --config
+          virsh change-media win11 sdc "${dir}/setup-$locale.iso" --insert --config
+          start
+          # Leave the media in the live VM only, through setup's guest reboots.
+          virsh define --validate ${domain}
+          # Answer the DVD boot prompt on the first boot only.
+          for _ in {1..10}; do
+            sleep 1
+            virsh send-key win11 KEY_SPACE
+          done
+          exec virt-viewer --attach -c qemu:///system win11 ;;
+        console) start; exec virt-viewer --attach -c qemu:///system win11 ;;
+        glass)
+          start
+          exec ${glassPython}/bin/python ${./glass.py} ${glass}/bin/looking-glass-client ;;
+        desktop)
+          ${lib.concatMapStringsSep "\n" (m: ''
+            test -d ${lib.escapeShellArg m.path} || { echo "Missing drive ${m.drive}" >&2; exit 1; }
+          '') cfg.mounts}
+          start
+          # passt accepts TCP before Windows boots. Wait for an RDP negotiation
+          # response (X.224 connection confirm, RDP_NEG_RSP) before requesting sudo.
+          deadline=$((SECONDS + 90))
+          while (( SECONDS < deadline )); do
+            # Expand reply inside the timeout child.
+            # shellcheck disable=SC2016
+            if timeout 3 ${pkgs.runtimeShell} -ec '
+              exec 3<>/dev/tcp/127.0.0.1/13389
+              printf "\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00\x01\x00\x08\x00\x03\x00\x00\x00" >&3
+              reply=$(od -An -tx1 -N19 <&3)
+              [[ $reply == *"03 00 00 13 0e d0 "*" 02 "*" 08 00 "* ]]
+            ' 2>/dev/null; then
+              # Pass the generated local account password over a pipe, never in argv.
+              sudo -v
+              sudo -n ${pkgs.coreutils}/bin/cat ${dir}/password |
+                xfreerdp /v:127.0.0.1:13389 /u:${user} /d:WIN11 /cert:tofu \
+                /from-stdin:force '/auth-pkg-list:!kerberos' \
+                +dynamic-resolution /sound +clipboard ${lib.escapeShellArgs drives}
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "RDP unavailable; check win11 console" >&2; exit 1 ;;
+        *) echo "win11 {on|off|status|desktop|console|glass|download|install|start|stop}" >&2; exit 1 ;;
+      esac
+    '';
+  };
+in {
+  options.windowsVM = with lib; {
+    enable = mkEnableOption "Windows 11 guest";
+    cores = mkOption { type = types.ints.between 2 64; default = 6; };
+    memoryGB = mkOption { type = types.ints.between 4 512; default = 12; };
+    diskGB = mkOption { type = types.ints.between 64 4096; default = 128; description = "Initial sparse disk capacity."; };
+    mounts = mkOption {
+      default = [];
+      type = types.listOf (types.submodule {
+        options = {
+          path = mkOption { type = types.strMatching "/[^,\n]+"; };
+          drive = mkOption { type = types.strMatching "[F-Z]"; };
+        };
+      });
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    assertions = [{
+      assertion = lib.allUnique (map (m: m.drive) cfg.mounts);
+      message = "Windows drive letters must be unique";
+    }];
+    virtualisation.libvirtd = {
+      enable = true;
+      # Don't resume guests that were running when the host shut down.
+      onBoot = "ignore";
+      qemu = { runAsRoot = false; swtpm.enable = true; };
+    };
+    systemd.services.libvirtd.path = [ pkgs.passt ];
+    users.users.${user}.extraGroups = [ "libvirtd" ];
+    programs.ssh.extraConfig = lib.mkBefore ''
+      Host win11
+        HostName 127.0.0.1
+        Port 12222
+        User ${user}
+        IdentityFile ~/.ssh/win11
+        IdentitiesOnly yes
+        PreferredAuthentications publickey
+        HostKeyAlgorithms ssh-ed25519
+      Host *
+    '';
+    environment.systemPackages = [
+      client
+      (pkgs.makeDesktopItem {
+        name = "win11";
+        desktopName = "Windows 11";
+        exec = "win11 desktop";
+        icon = "computer";
+        terminal = true;
+      })
+    ];
+    systemd.services.win11-define = {
+      wantedBy = [ "multi-user.target" ];
+      requires = [ "libvirtd.service" ];
+      after = [ "libvirtd.service" ];
+      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; UMask = "0077"; };
+      path = with pkgs; [ libvirt qemu openssl xorriso openssh util-linux ];
+      script = ''
+        install -d -m 0750 -g qemu-libvirtd ${dir}
+        cd ${dir}
+        if ! test -e windows.qcow2; then
+          qemu-img create -f qcow2 windows.qcow2 ${toString cfg.diskGB}G
+          chown qemu-libvirtd:qemu-libvirtd windows.qcow2
+        fi
+        if ! test -e password; then
+          openssl rand -hex 18 > password
+        fi
+        setupVersion="${./Autounattend.xml}:${./map-drives.ps1}:${./debloat.ps1}:${user}"
+        work=$(mktemp -d)
+        trap 'rm -rf "$work"' EXIT
+        # Keep private key material in the user's home, outside the Nix store.
+        key=${lib.escapeShellArg config.users.users.${user}.home}/.ssh/win11
+        runuser -u ${user} -- ${pkgs.runtimeShell} -ec '
+          umask 077
+          mkdir -p "$(dirname "$1")"
+          if [[ ! -e $1 ]]; then ssh-keygen -q -t ed25519 -N "" -C win11 -f "$1"; fi
+          ssh-keygen -y -P "" -f "$1"
+        ' -- "$key" > "$work/public"
+        mkdir "$work/ssh"
+        cut -d " " -f1,2 "$work/public" > "$work/ssh/win11.pub"
+        sed "s/@USER@/${user}/g" ${./ssh.ps1} > "$work/ssh/ssh.ps1"
+        cp ${./ssh.cmd} "$work/ssh/ssh.cmd"
+        xorriso -as mkisofs -J -V WIN11_SSH -o "$work/ssh.iso" "$work/ssh"
+        install -m 0640 -g qemu-libvirtd "$work/ssh.iso" ssh.tmp
+        mv ssh.tmp ssh.iso
+        mkdir "$work/setup"
+        for locale in ${lib.concatStringsSep " " (builtins.attrNames isoHashes)}; do
+          setup="setup-$locale.iso"
+          if [[ -f $setup && $(cat "$setup.version" 2>/dev/null || true) == "$setupVersion" ]]; then continue; fi
+          sed "s/@PASSWORD@/$(cat password)/g;s/@USER@/${user}/g;s/@LOCALE@/$locale/g" \
+            ${./Autounattend.xml} > "$work/setup/Autounattend.xml"
+          cp ${./map-drives.ps1} "$work/setup/map-drives.ps1"
+          cp ${./debloat.ps1} "$work/setup/debloat.ps1"
+          xorriso -as mkisofs -J -o setup.tmp "$work/setup"
+          chown root:qemu-libvirtd setup.tmp
+          chmod 0640 setup.tmp
+          mv setup.tmp "$setup"
+          echo "$setupVersion" > "$setup.version"
+        done
+        virsh -c qemu:///system define --validate ${domain}
+        virsh -c qemu:///system autostart win11 --disable
+      '';
+    };
+  };
+}
