@@ -2,7 +2,7 @@
   hostName = "hyprtop";
 
   nfs = {
-    server = "10.27.27.239";
+    server = "100.105.0.115";
     exportPath = "/BigNAS";
   };
 
