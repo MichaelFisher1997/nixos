@@ -4,6 +4,10 @@ let
   user = vars.user.name;
   dir = "/var/lib/libvirt/images/win11";
   disk = "${dir}/windows.qcow2";
+  sshInstaller = pkgs.fetchurl {
+    url = "https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64-v10.4.0.0.msi";
+    hash = "sha256-eI2GQ0ZKAetjZAov10b57SPRBrWpAaNfiNyM1A5Eask=";
+  };
   glassPython = pkgs.python3.withPackages (p: [ p.libvirt ]);
   glass = pkgs.looking-glass-client.overrideAttrs (old: {
     # SPICE is intentional: don't cover it with B7's missing-host dialog.
@@ -57,6 +61,11 @@ let
         <tpm model="tpm-crb"><backend type="emulator" version="2.0"/></tpm>
         <input type="tablet" bus="usb"/>
         <graphics type="spice"><listen type="none"/></graphics>
+        <sound model="ich9">
+          <codec type="output"/>
+          <audio id="1"/>
+        </sound>
+        <audio id="1" type="spice"/>
         <channel type="spicevmc"><target type="virtio" name="com.redhat.spice.0"/></channel>
         <video><model type="vga"/></video>
       </devices>
@@ -102,9 +111,42 @@ let
       mv -T "$tmp" windows.iso
     '';
   };
+  rdpPassword = pkgs.writeShellApplication {
+    name = "win11-rdp-password";
+    runtimeInputs = [ pkgs.coreutils ];
+    text = ''
+      cd ${dir}
+      umask 077
+      case "$1" in
+        read)
+          if [[ -f rdp-password ]]; then cat rdp-password; else cat password; fi ;;
+        save)
+          tmp=$(mktemp .rdp-password.XXXXXXXX)
+          cat > "$tmp"
+          mv -T "$tmp" rdp-password ;;
+        *) exit 1 ;;
+      esac
+    '';
+  };
+  changePassword = pkgs.writeText "change-password.ps1" ''
+    $ErrorActionPreference = 'Stop'
+    try {
+      function ReadPassword {
+        [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::ReadLine()))
+      }
+      $old = ReadPassword
+      $new = ReadPassword
+      $account = [ADSI]"WinNT://$env:COMPUTERNAME/$env:USERNAME,user"
+      $account.psbase.Invoke('ChangePassword', @($old, $new))
+      exit 0
+    } catch {
+      [Console]::Error.WriteLine('Windows rejected the password change. Check the current password and password policy.')
+      exit 1
+    }
+  '';
   client = pkgs.writeShellApplication {
     name = "win11";
-    runtimeInputs = with pkgs; [ libvirt virt-viewer freerdp coreutils curl xdg-utils ];
+    runtimeInputs = with pkgs; [ libvirt virt-viewer freerdp coreutils curl xdg-utils openssh glibc.bin ];
     text = ''
       export LIBVIRT_DEFAULT_URI=qemu:///system LC_ALL=C
       prepare_iso() {
@@ -141,6 +183,30 @@ let
         fi
       }
       case "''${1:-desktop}" in
+        passwd)
+          store=${rdpPassword}/bin/win11-rdp-password
+          ssh -o ConnectTimeout=8 -o BatchMode=yes win11 whoami || {
+            echo "Start Windows and verify ssh win11 first. Run ssh.cmd as administrator on WIN11_SSH if needed." >&2
+            exit 1
+          }
+          sudo -v
+          IFS= read -rs -p "New Windows password: " new
+          echo
+          IFS= read -rs -p "Confirm Windows password: " confirm
+          echo
+          [[ -n $new && $new == "$confirm" ]] || { echo "Empty or mismatched passwords." >&2; exit 1; }
+          unset confirm
+          command=$(iconv -f UTF-8 -t UTF-16LE ${changePassword} | base64 -w0)
+          old=$(sudo -n "$store" read)
+          {
+            printf %s "$old" | base64 -w0
+            echo
+            printf %s "$new" | base64 -w0
+            echo
+          } | ssh -T -o BatchMode=yes win11 "powershell.exe -NoProfile -NonInteractive -EncodedCommand $command"
+          printf '%s\n' "$new" | sudo "$store" save
+          unset old new
+          echo "Windows password and automatic RDP login updated." ;;
         on|start) start ;;
         status) virsh dominfo win11 ;;
         off|stop)
@@ -187,7 +253,7 @@ let
             ' 2>/dev/null; then
               # Pass the generated local account password over a pipe, never in argv.
               sudo -v
-              sudo -n ${pkgs.coreutils}/bin/cat ${dir}/password |
+              sudo -n ${rdpPassword}/bin/win11-rdp-password read |
                 xfreerdp /v:127.0.0.1:13389 /u:${user} /d:WIN11 /cert:tofu \
                 /from-stdin:force '/auth-pkg-list:!kerberos' \
                 +dynamic-resolution /sound +clipboard ${lib.escapeShellArgs drives}
@@ -196,7 +262,7 @@ let
             sleep 1
           done
           echo "RDP unavailable; check win11 console" >&2; exit 1 ;;
-        *) echo "win11 {on|off|status|desktop|console|glass|download|install|start|stop}" >&2; exit 1 ;;
+        *) echo "win11 {on|off|status|desktop|console|glass|passwd|download|install|start|stop}" >&2; exit 1 ;;
       esac
     '';
   };
@@ -282,6 +348,7 @@ in {
         cut -d " " -f1,2 "$work/public" > "$work/ssh/win11.pub"
         sed "s/@USER@/${user}/g" ${./ssh.ps1} > "$work/ssh/ssh.ps1"
         cp ${./ssh.cmd} "$work/ssh/ssh.cmd"
+        cp ${sshInstaller} "$work/ssh/openssh.msi"
         xorriso -as mkisofs -J -V WIN11_SSH -o "$work/ssh.iso" "$work/ssh"
         install -m 0640 -g qemu-libvirtd "$work/ssh.iso" ssh.tmp
         mv ssh.tmp ssh.iso
