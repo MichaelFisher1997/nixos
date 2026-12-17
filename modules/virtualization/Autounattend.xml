@@ -72,14 +72,6 @@
         </RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add">
           <Order>2</Order>
-          <Path>cmd /c for %d in (D E F G H) do if exist %d:\map-drives.ps1 copy /y %d:\map-drives.ps1 C:\Windows\map-drives.ps1</Path>
-        </RunSynchronousCommand>
-        <RunSynchronousCommand wcm:action="add">
-          <Order>3</Order>
-          <Path>reg add HKLM\Software\Microsoft\Windows\CurrentVersion\Run /v MapHostDrives /t REG_SZ /d "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\Windows\map-drives.ps1" /f</Path>
-        </RunSynchronousCommand>
-        <RunSynchronousCommand wcm:action="add">
-          <Order>4</Order>
           <Path>cmd /c for %d in (D E F G H) do if exist %d:\debloat.ps1 powershell.exe -NoProfile -ExecutionPolicy Bypass -File %d:\debloat.ps1</Path>
         </RunSynchronousCommand>
       </RunSynchronous>
@@ -96,7 +88,7 @@
       <FirstLogonCommands>
         <SynchronousCommand wcm:action="add">
           <Order>1</Order>
-          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$cd = Get-Volume -FileSystemLabel WIN11_SSH; &amp; ($cd.DriveLetter + ':\ssh.ps1')"</CommandLine>
+          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$cd = Get-Volume -FileSystemLabel WIN11_SSH; &amp; ($cd.DriveLetter + ':\ssh.ps1'); &amp; ($cd.DriveLetter + ':\debloat.ps1') -CurrentUser"</CommandLine>
         </SynchronousCommand>
       </FirstLogonCommands>
       <UserAccounts>

@@ -87,3 +87,4 @@ try {
 Get-NetTCPConnection -State Listen -LocalPort 22 | Format-Table LocalAddress,LocalPort,OwningProcess
 Write-Host 'SSH service started. Compare this fingerprint when connecting:'
 & "$bin\ssh-keygen.exe" -lf "$dir\ssh_host_ed25519_key.pub"
+& "$PSScriptRoot\shares\map-drives.ps1"

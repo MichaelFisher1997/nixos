@@ -4,6 +4,41 @@ let
   user = vars.user.name;
   dir = "/var/lib/libvirt/images/win11";
   disk = "${dir}/windows.qcow2";
+  nfsScript = pkgs.writeText "mount-nfs.ps1" (lib.replaceStrings
+    [ "@DRIVE@" "@EXPORT@" ]
+    [ (if cfg.nfsDrive == null then "" else cfg.nfsDrive)
+      (lib.replaceStrings [ "'" ] [ "''" ] "${vars.nfs.server}:${vars.nfs.exportPath}") ]
+    (builtins.readFile ./mount-nfs.ps1));
+  winfsp = pkgs.fetchurl {
+    url = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi";
+    hash = "sha256-Ns4B+e7bvmhCt/tL7cedfU9xmD6KzraHe0agezMcfhk=";
+  };
+  shares = pkgs.runCommand "win11-shares" {} ''
+    mkdir "$out"
+    cd ${pkgs.virtio-win}/viofs/w11/amd64
+    cp viofs.{inf,sys,cat} virtiofs.exe "$out/"
+    cp ${winfsp} "$out/winfsp.msi"
+    cp ${./map-drives.ps1} "$out/map-drives.ps1"
+    cp ${nfsScript} "$out/mount-nfs.ps1"
+    printf '%s\n' ${lib.escapeShellArgs (map (m: m.drive) cfg.mounts)} > "$out/drives.txt"
+  '';
+  # Keep guest writes owned by the desktop user, including SYSTEM writes.
+  fsDaemon = pkgs.writeShellScript "win11-virtiofsd" ''
+    set -eu
+    uid=$(${pkgs.coreutils}/bin/id -u ${lib.escapeShellArg user})
+    gid=$(${pkgs.coreutils}/bin/id -g ${lib.escapeShellArg user})
+    exec ${pkgs.virtiofsd}/bin/virtiofsd \
+      --translate-uid="squash-guest:0:$uid:4294967295" \
+      --translate-gid="squash-guest:0:$gid:4294967295" "$@"
+  '';
+  drivers = pkgs.runCommand "win11-virtio-drivers" {} ''
+    for driver in vioscsi NetKVM; do
+      mkdir -p "$out/$driver"
+      cd "${pkgs.virtio-win}/$driver/w11/amd64"
+      cp *.inf *.cat *.sys "$out/$driver/"
+    done
+    cp ${pkgs.virtio-win}/NetKVM/w11/amd64/*.exe "$out/NetKVM/"
+  '';
   sshInstaller = pkgs.fetchurl {
     url = "https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64-v10.4.0.0.msi";
     hash = "sha256-eI2GQ0ZKAetjZAov10b57SPRBrWpAaNfiNyM1A5Eask=";
@@ -21,7 +56,17 @@ let
       <name>win11</name>
       <uuid>ff08217b-56e5-4c88-ba49-5edf3bdadf03</uuid>
       <memory unit="GiB">${toString cfg.memoryGB}</memory>
+      ${lib.optionalString (cfg.mounts != []) ''
+        <memoryBacking><source type="memfd"/><access mode="shared"/></memoryBacking>
+      ''}
       <vcpu>${toString cfg.cores}</vcpu>
+      ${lib.optionalString (cfg.cpuPins != []) ''
+        <cputune>
+          ${lib.concatImapStringsSep "\n" (i: cpu:
+            ''<vcpupin vcpu="${toString (i - 1)}" cpuset="${toString cpu}"/>''
+          ) cfg.cpuPins}
+        </cputune>
+      ''}
       <os firmware="efi">
         <type arch="x86_64" machine="q35">hvm</type>
         <firmware>
@@ -29,15 +74,38 @@ let
         </firmware>
         <boot dev="hd"/><boot dev="cdrom"/>
       </os>
-      <features><acpi/><apic/><smm state="on"/></features>
+      <features>
+        <acpi/><apic/><smm state="on"/>
+        <!-- Let Windows use KVM's Hyper-V interrupt and timer interfaces. -->
+        <hyperv mode="custom">
+          <relaxed state="on"/>
+          <vapic state="on"/>
+          <spinlocks state="on" retries="8191"/>
+          <vpindex state="on"/>
+          <synic state="on"/>
+          <stimer state="on"/>
+        </hyperv>
+      </features>
       <cpu mode="host-passthrough">
         <topology sockets="1" cores="${toString cfg.cores}" threads="1"/>
       </cpu>
-      <clock offset="localtime"/>
+      <clock offset="localtime">
+        <timer name="hypervclock" present="yes"/>
+      </clock>
       <devices>
+        ${lib.concatMapStringsSep "\n" (m: ''
+          <filesystem type="mount" accessmode="passthrough">
+            <driver type="virtiofs"/>
+            <binary path="${fsDaemon}"/>
+            <source dir="${lib.escapeXML m.path}"/>
+            <target dir="win11-${m.drive}"/>
+          </filesystem>
+        '') cfg.mounts}
+        <!-- Keep this controller present in SATA mode for driver staging. -->
+        <controller type="scsi" index="0" model="virtio-scsi"/>
         <disk type="file" device="disk">
           <driver name="qemu" type="qcow2"/>
-          <source file="${disk}"/><target dev="sda" bus="sata"/>
+          <source file="${disk}"/><target dev="sda" bus="${if cfg.virtio then "scsi" else "sata"}"/>
         </disk>
         <disk type="file" device="cdrom">
           <target dev="sdb" bus="sata"/><readonly/>
@@ -51,7 +119,7 @@ let
         </disk>
         <interface type="user">
           <mac address="52:54:00:ae:31:11"/>
-          <model type="e1000e"/>
+          <model type="${if cfg.virtio then "virtio" else "e1000e"}"/>
           <backend type="passt"/>
           <portForward proto="tcp" address="127.0.0.1">
             <range start="13389" to="3389"/>
@@ -71,7 +139,6 @@ let
       </devices>
     </domain>
   '';
-  drives = map (m: "/drive:${m.drive},${m.path}") cfg.mounts;
   # Microsoft Windows 11 26H2 x64, English International and English (US).
   isoHashes = {
     en-GB = "7e3f373bd3c2321b5d5125dfcf718dfbf1a0abc50a267118669951890df98a5d";
@@ -183,6 +250,15 @@ let
         fi
       }
       case "''${1:-desktop}" in
+        drivers|shares)
+          script='\virtio.ps1'
+          if [[ $1 == shares ]]; then script='\shares\map-drives.ps1'; fi
+          ssh -T -o BatchMode=yes win11 '
+            $ErrorActionPreference = "Stop"
+            $cd = Get-Volume -FileSystemLabel WIN11_SSH
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File ($cd.DriveLetter + ":'"$script"'")
+            exit $LASTEXITCODE
+          ' ;;
         passwd)
           store=${rdpPassword}/bin/win11-rdp-password
           ssh -o ConnectTimeout=8 -o BatchMode=yes win11 whoami || {
@@ -256,20 +332,35 @@ let
               sudo -n ${rdpPassword}/bin/win11-rdp-password read |
                 xfreerdp /v:127.0.0.1:13389 /u:${user} /d:WIN11 /cert:tofu \
                 /from-stdin:force '/auth-pkg-list:!kerberos' \
-                +dynamic-resolution /sound +clipboard ${lib.escapeShellArgs drives}
+                /network:lan /gfx -wallpaper -menu-anims -window-drag \
+                +dynamic-resolution /sound +clipboard
               exit 0
             fi
             sleep 1
           done
           echo "RDP unavailable; check win11 console" >&2; exit 1 ;;
-        *) echo "win11 {on|off|status|desktop|console|glass|passwd|download|install|start|stop}" >&2; exit 1 ;;
+        *) echo "win11 {on|off|status|desktop|console|glass|passwd|drivers|shares|download|install|start|stop}" >&2; exit 1 ;;
       esac
     '';
   };
 in {
   options.windowsVM = with lib; {
     enable = mkEnableOption "Windows 11 guest";
+    # For a pre-existing SATA installation, boot once with this off and run
+    # `win11 drivers` before shutting down and enabling it. Also the fallback
+    # for an older disk image. Fresh installs load drivers from the setup DVD.
+    virtio = mkEnableOption "VirtIO SCSI and network";
+    nfsDrive = mkOption {
+      type = types.nullOr (types.strMatching "[G-Z]");
+      default = null;
+      description = "Windows drive letter for a direct mount of the host's NFS export.";
+    };
     cores = mkOption { type = types.ints.between 2 64; default = 6; };
+    cpuPins = mkOption {
+      type = types.listOf types.ints.unsigned;
+      default = [];
+      description = "Host logical CPU for each vCPU in order; empty lets Linux schedule freely.";
+    };
     memoryGB = mkOption { type = types.ints.between 4 512; default = 12; };
     diskGB = mkOption { type = types.ints.between 64 4096; default = 128; description = "Initial sparse disk capacity."; };
     mounts = mkOption {
@@ -277,7 +368,7 @@ in {
       type = types.listOf (types.submodule {
         options = {
           path = mkOption { type = types.strMatching "/[^,\n]+"; };
-          drive = mkOption { type = types.strMatching "[F-Z]"; };
+          drive = mkOption { type = types.strMatching "[G-Z]"; };
         };
       });
     };
@@ -285,8 +376,12 @@ in {
 
   config = lib.mkIf cfg.enable {
     assertions = [{
-      assertion = lib.allUnique (map (m: m.drive) cfg.mounts);
+      assertion = lib.allUnique ((map (m: m.drive) cfg.mounts) ++ lib.optional (cfg.nfsDrive != null) cfg.nfsDrive);
       message = "Windows drive letters must be unique";
+    } {
+      assertion = cfg.cpuPins == [] ||
+        (lib.length cfg.cpuPins == cfg.cores && lib.allUnique cfg.cpuPins);
+      message = "windowsVM.cpuPins must specify one distinct CPU per vCPU or be empty.";
     }];
     virtualisation.libvirtd = {
       enable = true;
@@ -333,7 +428,7 @@ in {
         if ! test -e password; then
           openssl rand -hex 18 > password
         fi
-        setupVersion="${./Autounattend.xml}:${./map-drives.ps1}:${./debloat.ps1}:${user}"
+        setupVersion="${./Autounattend.xml}:${./debloat.ps1}:${drivers}:${user}"
         work=$(mktemp -d)
         trap 'rm -rf "$work"' EXIT
         # Keep private key material in the user's home, outside the Nix store.
@@ -349,16 +444,21 @@ in {
         sed "s/@USER@/${user}/g" ${./ssh.ps1} > "$work/ssh/ssh.ps1"
         cp ${./ssh.cmd} "$work/ssh/ssh.cmd"
         cp ${sshInstaller} "$work/ssh/openssh.msi"
+        cp -r ${drivers} "$work/ssh/drivers"
+        cp ${./virtio.ps1} "$work/ssh/virtio.ps1"
+        cp ${./debloat.ps1} "$work/ssh/debloat.ps1"
+        cp -r ${shares} "$work/ssh/shares"
         xorriso -as mkisofs -J -V WIN11_SSH -o "$work/ssh.iso" "$work/ssh"
         install -m 0640 -g qemu-libvirtd "$work/ssh.iso" ssh.tmp
         mv ssh.tmp ssh.iso
         mkdir "$work/setup"
+        # Setup discovers this folder even if WinPE assigns different DVD letters.
+        cp -r ${drivers} "$work/setup/\$WinPEDriver\$"
         for locale in ${lib.concatStringsSep " " (builtins.attrNames isoHashes)}; do
           setup="setup-$locale.iso"
           if [[ -f $setup && $(cat "$setup.version" 2>/dev/null || true) == "$setupVersion" ]]; then continue; fi
           sed "s/@PASSWORD@/$(cat password)/g;s/@USER@/${user}/g;s/@LOCALE@/$locale/g" \
             ${./Autounattend.xml} > "$work/setup/Autounattend.xml"
-          cp ${./map-drives.ps1} "$work/setup/map-drives.ps1"
           cp ${./debloat.ps1} "$work/setup/debloat.ps1"
           xorriso -as mkisofs -J -o setup.tmp "$work/setup"
           chown root:qemu-libvirtd setup.tmp
