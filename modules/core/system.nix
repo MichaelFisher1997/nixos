@@ -7,6 +7,9 @@ in
 {
   system.stateVersion = lib.mkDefault "25.11";
 
+  environment.systemPackages = [ pkgs.openbao ];
+  environment.sessionVariables.BAO_ADDR = "https://bao.staticfish.co.uk";
+
   system.autoUpgrade = {
     enable = false;
     allowReboot = false;
